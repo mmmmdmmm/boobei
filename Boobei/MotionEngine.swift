@@ -56,6 +56,8 @@ final class MotionEngine: NSObject, ObservableObject {
     @Published private(set) var liveAcc = 0.0        // g
     @Published private(set) var dotFlat = 0.0
     @Published private(set) var dotRound = 0.0
+    @Published private(set) var lastDotFlat: Double?
+    @Published private(set) var lastDotRound: Double?
     @Published var note = ""
 
     /// 一次落地判定结束（nil 表示没看清）
@@ -266,12 +268,23 @@ final class MotionEngine: NSObject, ObservableObject {
         }
     }
 
-    /// 由落定后的“向上”向量判断朝上的是哪一面；太模棱两可返回 nil
+    /// 由落定后的“向上”向量判断朝上的是哪一面。
+    ///
+    /// 不再要求“像平放/凸放那样正对着”（AirPods 带柄，落地多半是歪着靠在柄上），
+    /// 只比落在哪个半球：余弦更大的那面算朝上；两面几乎一样（正好侧立）才判没看清。
     private func classify(_ up: Vec3) -> Face? {
         guard let cf = calibFlat, let cr = calibRound else { return nil }
         let df = up.dot(cf)
         let dr = up.dot(cr)
-        if max(df, dr) < 0.55 || abs(df - dr) < 0.25 { return nil }
+        lastDotFlat = df
+        lastDotRound = dr
+        if abs(df - dr) < 0.12 { return nil }
         return df > dr ? .flat : .round
+    }
+
+    /// 两个校准方向是否接近相反（接近 180° 才算有效校准）
+    var calibrationSeparation: Double? {
+        guard let cf = calibFlat, let cr = calibRound else { return nil }
+        return cf.dot(cr)
     }
 }

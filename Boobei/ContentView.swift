@@ -151,6 +151,12 @@ struct ContentView: View {
                     .foregroundColor(Color(hex: 0xF0B35A))
             }
 
+            if let sep = engine.calibrationSeparation, sep > -0.4 {
+                Text("两面校准方向太接近（余弦 \(String(format: "%.2f", sep))），落地可能判不准，建议按指定朝向重校。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(Color(hex: 0xF0B35A))
+            }
+
             HStack(spacing: 10) {
                 Text("转动 \(String(format: "%.1f", engine.liveRot)) rad/s")
                 Text("加速度 \(String(format: "%.2f", engine.liveAcc)) g")
@@ -436,6 +442,9 @@ struct ContentView: View {
                         Text("转动速率 \(String(format: "%.2f", engine.liveRot)) rad/s")
                         Text("线加速度 \(String(format: "%.2f", engine.liveAcc)) g")
                         Text("朝向余弦  平 \(String(format: "%.2f", engine.dotFlat))  凸 \(String(format: "%.2f", engine.dotRound))")
+                        if let df = engine.lastDotFlat, let dr = engine.lastDotRound {
+                            Text("上次落地  平 \(String(format: "%.2f", df))  凸 \(String(format: "%.2f", dr))")
+                        }
                     }
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(muted)
@@ -509,7 +518,11 @@ struct ContentView: View {
         guard let face = face else {
             verdictTitle = "没看清落点"
             verdictColor = gold
-            verdictText = "耳机可能没落平，或者落在软东西上。捡起来，再掷一次。"
+            var detail = ""
+            if let df = engine.lastDotFlat, let dr = engine.lastDotRound {
+                detail = "（平 \(String(format: "%.2f", df)) / 凸 \(String(format: "%.2f", dr))）"
+            }
+            verdictText = "耳机可能正好侧立着没落平\(detail)。捡起来，再掷一次。"
             return
         }
 
