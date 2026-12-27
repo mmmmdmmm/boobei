@@ -29,16 +29,16 @@ extension Vec3 {
 /// 读取 AirPods 运动传感器（CMHeadphoneMotionManager），检测一次真实抛掷并判断落地时哪一面朝上。
 ///
 /// 判断思路：
-/// 1. 校准：耳机静置时加速度计读到的“向上”方向在耳机坐标系里的向量，平放记录一份、凸放记录一份。
-/// 2. 掷出：静置武装后，陀螺仪角速度或加速度突然飙升 → 进入飞行状态。
-/// 3. 落地：飞行超过 0.25 秒后，角速度和线加速度同时安静下来并持续 0.5 秒 → 判定落定。
-/// 4. 朝向：取落定后的“向上”向量，和校准的两个向量比余弦相似度，谁大算哪面。
+/// 1. 校准：耳机静置时总加速度（gravity + userAcceleration）的反方向即“向上”向量，平放记录一份、凸放记录一份。
+/// 2. 掷出：轻微拿稳武装后，陀螺仪飙升、加速度飙升或出现失重（松手自由落体） → 进入飞行状态。
+/// 3. 落地：飞行超过 0.20 秒后，角速度低且总加速度稳定在 1g 附近持续 0.35 秒 → 判定落定（避免受翻转后 CoreMotion gravity 滞后影响）。
+/// 4. 朝向：取落定稳停期间的平均“向上”向量，和校准的两个向量比余弦相似度，谁大算哪面。
 final class MotionEngine: NSObject, ObservableObject {
 
     enum Phase {
         case idle                 // 不监听掷出（未武装 / 已出结果）
         case calibrating(Face)
-        case ready                // 已武装，等待掷出
+        case ready                // 已进入准备，拿稳后等待掷出
         case flying
         case landed
     }
@@ -50,10 +50,14 @@ final class MotionEngine: NSObject, ObservableObject {
 
     @Published private(set) var streaming = false
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var isArmed = false
     @Published private(set) var calibFlat: Vec3?
     @Published private(set) var calibRound: Vec3?
     @Published private(set) var liveRot = 0.0        // rad/s
-    @Published private(set) var liveAcc = 0.0        // g
+    @Published private(set) var liveAcc = 0.0        // g (userAcceleration)
+    @Published private(set) var liveTotalAcc = 1.0   // g (|gravity + userAcceleration|)
+    @Published private(set) var liveDeltaAcc = 0.0   // g (帧间合加速度变化)
+    @Published private(set) var liveSettle = 0.0     // s (稳停累计)
     @Published private(set) var dotFlat = 0.0
     @Published private(set) var dotRound = 0.0
     @Published private(set) var lastDotFlat: Double?
@@ -64,15 +68,20 @@ final class MotionEngine: NSObject, ObservableObject {
     var onFace: ((Face?) -> Void)?
     /// 检测到掷出
     var onFlying: (() -> Void)?
-    /// 飞行超时
+    /// 飞行超时或断流
     var onTimeout: (() -> Void)?
 
     private var lastUpdate = Date.distantPast
     private var lastSeen = Date.distantPast
+    private var lastTotalAcc: Vec3?
     private var restTime = 0.0
-    private var armed = false
-    private var flyingTime = 0.0
+    private var freeFallTime = 0.0
+    private var flyingStart = Date.distantPast
     private var settleTime = 0.0
+    private var settleSumX = 0.0
+    private var settleSumY = 0.0
+    private var settleSumZ = 0.0
+    private var settleCount = 0
     private var calibSumX = 0.0
     private var calibSumY = 0.0
     private var calibSumZ = 0.0
@@ -97,6 +106,16 @@ final class MotionEngine: NSObject, ObservableObject {
     }
 
     var hasCalibration: Bool { calibFlat != nil && calibRound != nil }
+
+    var phaseLabel: String {
+        switch phase {
+        case .idle: return "待命"
+        case .calibrating(let f): return "校准\(f.rawValue)"
+        case .ready: return isArmed ? "已武装（可掷）" : "等待拿稳"
+        case .flying: return "飞行中（等落地）"
+        case .landed: return "已落地"
+        }
+    }
 
     // MARK: - 持久化
 
@@ -130,12 +149,34 @@ final class MotionEngine: NSObject, ObservableObject {
             self.handle(motion)
         }
         watchdog?.invalidate()
-        watchdog = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            guard self.activeCalibration == nil else { return }
-            let stale = Date().timeIntervalSince(self.lastSeen) > 2.5
-            if stale != !self.streaming {
-                self.streaming = !stale
+        watchdog = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tickWatchdog()
+        }
+    }
+
+    private func tickWatchdog() {
+        let now = Date()
+        if activeCalibration == nil {
+            let stale = now.timeIntervalSince(lastSeen) > 2.5
+            if stale != !streaming {
+                streaming = !stale
+            }
+        }
+
+        if case .flying = phase {
+            let elapsed = now.timeIntervalSince(flyingStart)
+            let silence = now.timeIntervalSince(lastSeen)
+
+            // 落地后耳机可能因离耳/静置暂停推送运动数据；若已采到稳定姿态且停流 >= 0.6s，直接落定
+            if elapsed >= 0.20 && silence >= 0.60 && settleCount >= 1 {
+                finishLanding(fallbackUp: nil)
+                return
+            }
+            // 按真实经过时间判超时，或飞行中彻底断流 >= 2.5s，避免永远卡在「等落地」
+            if elapsed >= 6.0 || (elapsed >= 0.30 && silence >= 2.5) {
+                phase = .idle
+                liveSettle = 0
+                onTimeout?()
             }
         }
     }
@@ -170,6 +211,8 @@ final class MotionEngine: NSObject, ObservableObject {
         defaults.removeObject(forKey: keyFlat)
         defaults.removeObject(forKey: keyRound)
         phase = .idle
+        isArmed = false
+        liveSettle = 0
         note = ""
     }
 
@@ -178,9 +221,15 @@ final class MotionEngine: NSObject, ObservableObject {
     /// 武装：开始监听下一次抛掷
     func armThrow() {
         restTime = 0
-        flyingTime = 0
+        freeFallTime = 0
+        flyingStart = Date.distantPast
         settleTime = 0
-        armed = false
+        settleSumX = 0
+        settleSumY = 0
+        settleSumZ = 0
+        settleCount = 0
+        liveSettle = 0
+        isArmed = false
         phase = .ready
         note = ""
     }
@@ -188,7 +237,11 @@ final class MotionEngine: NSObject, ObservableObject {
     /// 回到不监听状态
     func disarm() {
         phase = .idle
-        armed = false
+        isArmed = false
+        freeFallTime = 0
+        settleTime = 0
+        settleCount = 0
+        liveSettle = 0
     }
 
     // MARK: - 传感器回调
@@ -201,14 +254,36 @@ final class MotionEngine: NSObject, ObservableObject {
         if !streaming { streaming = true }
 
         let g = motion.gravity
-        let up = Vec3(x: -g.x, y: -g.y, z: -g.z).normalized()
+        let a = motion.userAcceleration
+        let totalAcc = Vec3(x: g.x + a.x, y: g.y + a.y, z: g.z + a.z)
+        let totalMag = totalAcc.length
+        let deltaAcc: Double
+        if let prev = lastTotalAcc {
+            deltaAcc = Vec3(
+                x: totalAcc.x - prev.x,
+                y: totalAcc.y - prev.y,
+                z: totalAcc.z - prev.z
+            ).length
+        } else {
+            deltaAcc = 0
+        }
+        lastTotalAcc = totalAcc
+
+        // 静止时总加速度就是真实重力，不受 AirPods 翻转后 CoreMotion gravity 估计滞后影响
+        let up: Vec3
+        if totalMag > 0.25 {
+            up = Vec3(x: -totalAcc.x, y: -totalAcc.y, z: -totalAcc.z).normalized()
+        } else {
+            up = Vec3(x: -g.x, y: -g.y, z: -g.z).normalized()
+        }
 
         let r = motion.rotationRate
         let rot = (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()
-        let a = motion.userAcceleration
         let acc = (a.x * a.x + a.y * a.y + a.z * a.z).squareRoot()
         liveRot = rot
         liveAcc = acc
+        liveTotalAcc = totalMag
+        liveDeltaAcc = deltaAcc
         if let cf = calibFlat { dotFlat = up.dot(cf) }
         if let cr = calibRound { dotRound = up.dot(cr) }
 
@@ -232,40 +307,98 @@ final class MotionEngine: NSObject, ObservableObject {
             }
 
         case .ready:
-            // 先静置一会儿再允许触发，避免拿耳机的手势误判成抛掷
-            if rot < 0.8 && acc < 0.10 {
+            // 先轻微拿稳再允许触发，避免点按钮瞬间的手势误判成抛掷
+            let magErr = abs(totalMag - 1.0)
+            if rot < 1.2 && magErr < 0.22 {
                 restTime += dt
             } else {
                 restTime = 0
             }
-            if restTime >= 0.30 { armed = true }
-            if armed && (rot > 4.0 || acc > 1.2) {
-                armed = false
-                flyingTime = 0
+            if restTime >= 0.20 && !isArmed {
+                isArmed = true
+            }
+
+            // 失重检测：直接松手自由落体时 totalMag 会明显跌到 0.55g 以下
+            if isArmed && totalMag < 0.55 {
+                freeFallTime += dt
+            } else {
+                freeFallTime = 0
+            }
+
+            if isArmed && (rot > 3.0 || acc > 0.90 || freeFallTime >= 0.05) {
+                isArmed = false
+                freeFallTime = 0
+                flyingStart = now
                 settleTime = 0
+                settleSumX = 0
+                settleSumY = 0
+                settleSumZ = 0
+                settleCount = 0
+                liveSettle = 0
                 phase = .flying
                 onFlying?()
             }
 
         case .flying:
-            flyingTime += dt
-            if rot < 0.7 && acc < 0.12 {
+            let elapsed = now.timeIntervalSince(flyingStart)
+            let magErr = abs(totalMag - 1.0)
+            // 用角速度 + 合加速度接近 1g 且帧间稳定判断落定，绕开翻转后 userAcceleration 长期偏大的问题
+            let isStill = rot < 0.85 && magErr < 0.18 && deltaAcc < 0.12
+            let isMoving = rot > 1.6 || magErr > 0.30 || deltaAcc > 0.25
+
+            if isStill {
                 settleTime += dt
-            } else {
+                settleSumX += up.x
+                settleSumY += up.y
+                settleSumZ += up.z
+                settleCount += 1
+            } else if isMoving {
                 settleTime = 0
+                settleSumX = 0
+                settleSumY = 0
+                settleSumZ = 0
+                settleCount = 0
+            } else {
+                // 轻微床面/桌面余震不直接清零，平滑回退
+                settleTime = max(0, settleTime - dt * 0.5)
+                if settleTime == 0 {
+                    settleSumX = 0
+                    settleSumY = 0
+                    settleSumZ = 0
+                    settleCount = 0
+                }
             }
-            if flyingTime >= 0.25 && settleTime >= 0.50 {
-                phase = .landed
-                let face = classify(up)
-                onFace?(face)
-            } else if flyingTime > 8.0 {
+            liveSettle = settleTime
+
+            if elapsed >= 0.20 && settleTime >= 0.35 && settleCount >= 4 {
+                finishLanding(fallbackUp: up)
+            } else if elapsed >= 6.0 {
                 phase = .idle
+                liveSettle = 0
                 onTimeout?()
             }
 
         case .landed, .idle:
             break
         }
+    }
+
+    private func finishLanding(fallbackUp: Vec3?) {
+        let settledUp: Vec3
+        if settleCount > 0 {
+            settledUp = Vec3(x: settleSumX, y: settleSumY, z: settleSumZ).normalized()
+        } else if let fallbackUp = fallbackUp {
+            settledUp = fallbackUp
+        } else {
+            phase = .idle
+            liveSettle = 0
+            onTimeout?()
+            return
+        }
+        phase = .landed
+        liveSettle = 0
+        let face = classify(settledUp)
+        onFace?(face)
     }
 
     /// 由落定后的“向上”向量判断朝上的是哪一面。

@@ -297,13 +297,13 @@ struct ContentView: View {
                 if armed || flying {
                     HStack(spacing: 8) {
                         Circle()
-                            .fill(flying ? Color(hex: 0xFF8A68) : gold)
+                            .fill(flying ? Color(hex: 0xFF8A68) : (engine.isArmed ? gold : goldDim))
                             .frame(width: 7, height: 7)
                             .opacity(flying ? 1 : 0.85)
-                        Text(flying ? "掷出——等落地" : "监听中 · 可以掷了")
+                        Text(flying ? "掷出——等落地" : (engine.isArmed ? "监听中 · 可以掷了" : "先拿稳耳机…"))
                             .font(.system(size: 11.5))
                             .tracking(1.5)
-                            .foregroundColor(flying ? Color(hex: 0xFF8A68) : gold)
+                            .foregroundColor(flying ? Color(hex: 0xFF8A68) : (engine.isArmed ? gold : muted))
                     }
                     .padding(.bottom, 12)
                 }
@@ -384,35 +384,50 @@ struct ContentView: View {
     // MARK: - 主按钮
 
     private var actionButton: some View {
-        Button {
-            primaryAction()
-        } label: {
-            VStack(spacing: 3) {
-                Text(primaryLabel)
-                    .font(.custom("Songti SC", size: 23))
-                    .fontWeight(.black)
-                    .tracking(6)
-                Text(primarySubLabel)
-                    .font(.system(size: 10))
-                    .tracking(2.4)
-                    .opacity(0.72)
+        VStack(spacing: 8) {
+            Button {
+                primaryAction()
+            } label: {
+                VStack(spacing: 3) {
+                    Text(primaryLabel)
+                        .font(.custom("Songti SC", size: 23))
+                        .fontWeight(.black)
+                        .tracking(6)
+                    Text(primarySubLabel)
+                        .font(.system(size: 10))
+                        .tracking(2.4)
+                        .opacity(0.72)
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle())
+            .disabled(armed || flying)
+            .opacity((armed || flying) ? 0.72 : 1.0)
+
+            if armed || flying {
+                Button("取消本次") {
+                    cancelThrow()
+                }
+                .font(.system(size: 12))
+                .foregroundColor(muted)
+                .padding(.top, 2)
             }
         }
-        .buttonStyle(PrimaryButtonStyle())
-        .disabled(armed || flying)
-        .opacity((armed || flying) ? 0.72 : 1.0)
     }
 
     private var primaryLabel: String {
         if step == 2 { return "再问一卦" }
         if flying { return "掷出——" }
-        if armed { return step == 0 ? "等待第一掷…" : "等待第二掷…" }
+        if armed {
+            if !engine.isArmed { return "先拿稳耳机…" }
+            return step == 0 ? "等待第一掷…" : "等待第二掷…"
+        }
         return step == 0 ? "开始第一掷" : "准备第二掷"
     }
 
     private var primarySubLabel: String {
         if step == 2 { return "ASK AGAIN" }
-        if armed || flying { return "THROW THE AIRPOD" }
+        if flying { return "WAITING TO LAND" }
+        if armed { return engine.isArmed ? "THROW THE AIRPOD" : "HOLD STEADY" }
         return step == 0 ? "TAP TO ARM · THROW ONE BUD" : "TAP TO ARM · THROW AGAIN"
     }
 
@@ -431,6 +446,15 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
+    private func cancelThrow() {
+        engine.disarm()
+        armed = false
+        flying = false
+        verdictTitle = step == 0 ? "心诚则灵" : "第一掷 · \(firstFace?.rawValue ?? "")"
+        verdictColor = step == 0 ? gold : Color(hex: 0xFF8A68)
+        verdictText = step == 0 ? "默念所问之事，轻掷耳机。" : "已取消第二掷。准备好后重新点击准备第二掷。"
+    }
+
     // MARK: - 底部
 
     private var footer: some View {
@@ -438,9 +462,11 @@ struct ContentView: View {
             if calibrated && !needCalib {
                 DisclosureGroup {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("运动数据：\(engine.streaming ? "已连接" : "等待中")")
+                        Text("运动数据：\(engine.streaming ? "已连接" : "等待中") · \(engine.phaseLabel)")
                         Text("转动速率 \(String(format: "%.2f", engine.liveRot)) rad/s")
                         Text("线加速度 \(String(format: "%.2f", engine.liveAcc)) g")
+                        Text("合加速度 \(String(format: "%.2f", engine.liveTotalAcc)) g  变化 \(String(format: "%.2f", engine.liveDeltaAcc))")
+                        Text("稳停计时 \(String(format: "%.2f", engine.liveSettle)) s")
                         Text("朝向余弦  平 \(String(format: "%.2f", engine.dotFlat))  凸 \(String(format: "%.2f", engine.dotRound))")
                         if let df = engine.lastDotFlat, let dr = engine.lastDotRound {
                             Text("上次落地  平 \(String(format: "%.2f", df))  凸 \(String(format: "%.2f", dr))")
@@ -502,9 +528,9 @@ struct ContentView: View {
         engine.onTimeout = {
             flying = false
             armed = false
-            verdictTitle = "没听到落地"
+            verdictTitle = "没等到落稳"
             verdictColor = gold
-            verdictText = "可能落在地毯上，或者还没停稳。捡起来再掷一次。"
+            verdictText = "可能落面还在晃动，或耳机停流了。捡起来再掷一次。"
         }
 
         engine.start()
